@@ -13,6 +13,7 @@ router.use(authMiddleware);
 router.use(auditLog);
 
 const leadStatus = z.enum(['new', 'contacted', 'qualified', 'converted', 'lost']);
+export const LEAD_CONTACTED_BY = ['Freeda', 'Shyam', 'Manju', 'Santhosh'] as const;
 
 const createLeadSchema = z.object({
   lead_name: z.string().trim().min(1),
@@ -26,6 +27,13 @@ const createLeadSchema = z.object({
   currency: z.string().trim().optional().nullable(),
   notes: z.string().optional().nullable(),
   assigned_to: z.string().uuid().optional().nullable(),
+  category: z.string().trim().optional().nullable(),
+  contacted_by: z.enum(LEAD_CONTACTED_BY).optional().nullable().or(z.literal('').transform(() => null)),
+  job_title: z.string().trim().optional().nullable(),
+  city: z.string().trim().optional().nullable(),
+  website: z.string().trim().optional().nullable(),
+  linkedin_company: z.string().trim().optional().nullable(),
+  linkedin_person: z.string().trim().optional().nullable(),
 });
 
 const updateLeadSchema = createLeadSchema.partial();
@@ -110,9 +118,28 @@ async function attachConvertedBuyer(
   };
 }
 
+router.get('/categories', async (req, res) => {
+  let query = supabase.from('leads').select('category').is('deleted_at', null).not('category', 'is', null);
+  const userId = req.user?.id;
+  const role = req.user?.role;
+  if (!isPrivileged(role) && userId) query = query.or(ownLeadFilter(userId));
+  const { data, error } = await query;
+  if (error) {
+    if (/category/i.test(error.message || '')) {
+      return res.json({ data: ['Scottish manufacturing event 2026'], contacted_by: LEAD_CONTACTED_BY });
+    }
+    return res.status(500).json({ error: error.message });
+  }
+  const names = new Set(
+    (data || []).map((row) => String(row.category || '').trim()).filter(Boolean),
+  );
+  names.add('Scottish manufacturing event 2026');
+  res.json({ data: [...names].sort((a, b) => a.localeCompare(b)), contacted_by: LEAD_CONTACTED_BY });
+});
+
 // GET /api/leads — list (active by default; trash=1 for soft-deleted)
 router.get('/', async (req, res) => {
-  const { status, search, page = '1', limit = '50', trash } = req.query;
+  const { status, search, page = '1', limit = '50', trash, category, contacted_by } = req.query;
   const p = Math.max(1, Number(page));
   const l = Math.min(200, Number(limit) || 50);
   const showTrash = trash === '1' || trash === 'true';
@@ -129,6 +156,8 @@ router.get('/', async (req, res) => {
   }
 
   if (status && status !== 'all') query = query.eq('status', String(status));
+  if (category && category !== 'all') query = query.eq('category', String(category));
+  if (contacted_by && contacted_by !== 'all') query = query.eq('contacted_by', String(contacted_by));
   if (search) {
     const s = String(search).replace(/[%_,()]/g, ' ').trim();
     if (s) {
