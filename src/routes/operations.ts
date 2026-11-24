@@ -56,6 +56,20 @@ async function requireOperations(req: express.Request, res: express.Response) {
   return { userId, superAdmin: access.superAdmin };
 }
 
+async function canWorkSend(
+  access: { userId: string; superAdmin: boolean },
+  send: { user_id: string; enquiry_id: string },
+) {
+  if (access.superAdmin || send.user_id === access.userId) return true;
+  const { data } = await supabase
+    .from("enquiry_operators")
+    .select("user_id")
+    .eq("enquiry_id", send.enquiry_id)
+    .eq("user_id", access.userId)
+    .maybeSingle();
+  return Boolean(data);
+}
+
 async function ensureQuotation(enquiry: Record<string, any>, userId: string) {
   const { data: existing } = await supabase
     .from("quotations")
@@ -669,8 +683,8 @@ router.put("/agents/:id", async (req, res) => {
 
   const { data: send } = await supabase.from("enquiry_agent_sends").select("*").eq("id", req.params.id).maybeSingle();
   if (!send) return res.status(404).json({ error: "Agent send not found" });
-  if (send.user_id !== access.userId && !access.superAdmin) {
-    return res.status(403).json({ error: "You can only update the agents you sent" });
+  if (!(await canWorkSend(access, send))) {
+    return res.status(403).json({ error: "Join this inquiry before adding a quote" });
   }
 
   const { data, error } = await supabase
@@ -705,8 +719,8 @@ router.delete("/agents/:id", async (req, res) => {
   if (!access) return;
   const { data: send } = await supabase.from("enquiry_agent_sends").select("*").eq("id", req.params.id).maybeSingle();
   if (!send) return res.status(404).json({ error: "Agent send not found" });
-  if (send.user_id !== access.userId && !access.superAdmin) {
-    return res.status(403).json({ error: "You can only remove the agents you added" });
+  if (!(await canWorkSend(access, send))) {
+    return res.status(403).json({ error: "Join this inquiry before removing an agent" });
   }
   if (send.vendor_quote_id) {
     const { data: quote } = await supabase.from("quotation_vendor_quotes").select("quotation_id, is_chosen").eq("id", send.vendor_quote_id).maybeSingle();
@@ -727,8 +741,8 @@ router.post("/agents/:id/best", async (req, res) => {
 
   const { data: send } = await supabase.from("enquiry_agent_sends").select("*").eq("id", req.params.id).maybeSingle();
   if (!send) return res.status(404).json({ error: "Agent send not found" });
-  if (send.user_id !== access.userId && !access.superAdmin) {
-    return res.status(403).json({ error: "You can only choose a quote you received" });
+  if (!(await canWorkSend(access, send))) {
+    return res.status(403).json({ error: "Join this inquiry before choosing a best quote" });
   }
   if (send.quoted_price == null && !String(send.notes || "").trim()) {
     return res.status(400).json({ error: "Paste the quote before choosing it" });
