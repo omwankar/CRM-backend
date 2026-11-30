@@ -121,6 +121,16 @@ function columnFor(sends: Array<{ quoted_price?: number | null; notes?: string |
   return "waiting";
 }
 
+function quoteWasSent(notes?: string | null) {
+  if (!String(notes || "").trim()) return false;
+  try {
+    const parsed = JSON.parse(notes as string) as { sent?: boolean };
+    return Boolean(parsed.sent);
+  } catch {
+    return false;
+  }
+}
+
 function firstAmount(text: string) {
   const match = String(text || "").replace(/,/g, "").match(/(\d+(?:\.\d+)?)/);
   return match ? Number(match[1]) : null;
@@ -248,7 +258,7 @@ router.get("/pipeline", async (req, res) => {
     }, {});
   }
 
-  const openRows = rows.filter((row) => !CLOSED.includes(row.stage));
+  const openRows = rows.filter((row) => !CLOSED.includes(row.stage) && !quoteWasSent(row.client_price_notes));
   const openIds = new Set(openRows.map((row) => row.id));
   const rank = new Map(openRows.map((row, index) => [row.id, index + 1]));
 
@@ -268,7 +278,11 @@ router.get("/pipeline", async (req, res) => {
     return {
       ...row,
       route: routeLine(row),
-      column: CLOSED.includes(row.stage) ? "closed" : columnFor(rowSends),
+      column: CLOSED.includes(row.stage)
+        ? "closed"
+        : quoteWasSent(row.client_price_notes)
+          ? "quote_sent"
+          : columnFor(rowSends),
       priority_rank: rank.get(row.id) ?? null,
       rates_sent: rowSends.length,
       rates_received: rowSends.filter((send) => hasQuote(send)).length,
