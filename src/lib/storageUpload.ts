@@ -8,7 +8,7 @@ const supabase = createClient(process.env.SUPABASE_URL!, process.env.SUPABASE_SE
 });
 
 const FOLDER_RE =
-  /^(tasks|projects|library|jobs|kb|quotation-vendor-quotes|quotes|certifications|invoices|uploads|documents)(\/[A-Za-z0-9._-]+)*$/;
+  /^(tasks|projects|library|jobs|kb|quotation-vendor-quotes|quotes|certifications|invoices|uploads|documents|ops-rates)(\/[A-Za-z0-9._-]+)*$/;
 
 let ensurePromise: Promise<void> | null = null;
 

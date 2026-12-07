@@ -110,24 +110,24 @@ async function ensureQuotation(enquiry: Record<string, any>, userId: string) {
   return data;
 }
 
-function hasQuote(send: { quoted_price?: number | null; notes?: string | null; is_best?: boolean }) {
-  return send.quoted_price != null || Boolean(String(send.notes || "").trim());
+function hasQuote(send: { quoted_price?: number | null; notes?: string | null; is_best?: boolean; rate_screenshot_url?: string | null }) {
+  return send.quoted_price != null || Boolean(String(send.notes || "").trim()) || Boolean(String(send.rate_screenshot_url || "").trim());
 }
 
-function columnFor(sends: Array<{ quoted_price?: number | null; notes?: string | null; is_best?: boolean }>) {
+function columnFor(sends: Array<{ quoted_price?: number | null; notes?: string | null; is_best?: boolean; rate_screenshot_url?: string | null }>) {
   if (!sends.length) return "to_send";
   if (sends.some((send) => send.is_best)) return "best_selected";
   if (sends.some((send) => hasQuote(send))) return "choose_best";
   return "waiting";
 }
 
-function quoteWasSent(notes?: string | null) {
-  if (!String(notes || "").trim()) return false;
+function quoteFlags(notes?: string | null) {
+  if (!String(notes || "").trim()) return { sent: false, revised: false };
   try {
-    const parsed = JSON.parse(notes as string) as { sent?: boolean };
-    return Boolean(parsed.sent);
+    const parsed = JSON.parse(notes as string) as { sent?: boolean; revised?: string };
+    return { sent: Boolean(parsed.sent), revised: Boolean(String(parsed.revised || "").trim()) };
   } catch {
-    return false;
+    return { sent: false, revised: false };
   }
 }
 
@@ -189,21 +189,29 @@ router.get("/pipeline", async (req, res) => {
 
   const includeClosed = req.query.closed === "1";
   const opsIds = await operationsEnquiryIds();
-  let enquiryQuery = supabase
-    .from("enquiries")
-    .select("id, enquiry_number, title, requirement, stage, created_at, created_by, prospect_name, client_email, client_currency, standalone_project_name, client_price_notes, outcome, notes")
-    .order("created_at", { ascending: false })
-    .limit(200);
-  if (opsIds.length) enquiryQuery = enquiryQuery.in("id", opsIds);
-  else enquiryQuery = enquiryQuery.eq("id", "00000000-0000-0000-0000-000000000000");
-  if (!includeClosed) {
-    enquiryQuery = enquiryQuery.neq("stage", "won_closed").neq("stage", "lost_closed");
-  }
+  const enquiryCols = "id, enquiry_number, title, requirement, stage, created_at, created_by, prospect_name, client_email, client_currency, standalone_project_name, client_price_notes, outcome, notes";
+  const emptyId = "00000000-0000-0000-0000-000000000000";
+  const scopeIds = opsIds.length ? opsIds : [emptyId];
 
-  const [{ data: members }, { data: enquiries, error }] = await Promise.all([
+  const openQuery = supabase
+    .from("enquiries")
+    .select(enquiryCols)
+    .in("id", scopeIds)
+    .neq("stage", "won_closed")
+    .neq("stage", "lost_closed")
+    .order("created_at", { ascending: false })
+    .limit(400);
+  const closedQuery = includeClosed
+    ? supabase.from("enquiries").select(enquiryCols).in("id", scopeIds).in("stage", CLOSED).order("created_at", { ascending: false }).limit(200)
+    : null;
+
+  const [{ data: members }, openRes, closedRes] = await Promise.all([
     supabase.from("users").select("id, full_name").eq("in_operations", true).eq("is_active", true).order("full_name"),
-    enquiryQuery,
+    openQuery,
+    closedQuery ?? Promise.resolve({ data: [] as Array<Record<string, never>>, error: null }),
   ]);
+  const error = openRes.error || closedRes.error;
+  const enquiries = [...(openRes.data || []), ...(closedRes.data || [])] as Array<Record<string, any>>;
   let directoryQuery = await supabase.from("operations_agents").select("id, company_name, contact_name, email, phone, country, mode, created_at").order("company_name");
   if (directoryQuery.error && /country|mode/i.test(directoryQuery.error.message || "")) {
     directoryQuery = await supabase.from("operations_agents").select("id, company_name, contact_name, email, phone, created_at").order("company_name") as typeof directoryQuery;
@@ -258,7 +266,10 @@ router.get("/pipeline", async (req, res) => {
     }, {});
   }
 
-  const openRows = rows.filter((row) => !CLOSED.includes(row.stage) && !quoteWasSent(row.client_price_notes));
+  const openRows = rows.filter((row) => {
+    const flags = quoteFlags(row.client_price_notes);
+    return !CLOSED.includes(row.stage) && !flags.sent && !flags.revised;
+  });
   const openIds = new Set(openRows.map((row) => row.id));
   const rank = new Map(openRows.map((row, index) => [row.id, index + 1]));
 
@@ -275,14 +286,17 @@ router.get("/pipeline", async (req, res) => {
   const inquiries = rows.map((row) => {
     const rowSends = sends.filter((send) => send.enquiry_id === row.id);
     const rowOps = operators.filter((op) => op.enquiry_id === row.id);
+    const flags = quoteFlags(row.client_price_notes);
     return {
       ...row,
       route: routeLine(row),
       column: CLOSED.includes(row.stage)
         ? "closed"
-        : quoteWasSent(row.client_price_notes)
-          ? "quote_sent"
-          : columnFor(rowSends),
+        : flags.revised
+          ? "revised"
+          : flags.sent
+            ? "quote_sent"
+            : columnFor(rowSends),
       priority_rank: rank.get(row.id) ?? null,
       rates_sent: rowSends.length,
       rates_received: rowSends.filter((send) => hasQuote(send)).length,
@@ -302,7 +316,7 @@ router.get("/pipeline", async (req, res) => {
           user_name: names[update.user_id] || "Operations",
         })),
     };
-  });
+  }) as Array<Record<string, any>>;
 
   for (const inquiry of inquiries) {
     if (!openIds.has(inquiry.id)) continue;
@@ -373,7 +387,7 @@ router.get("/pipeline", async (req, res) => {
         user_name: names[send.user_id] || "Operations",
         enquiry_id: send.enquiry_id,
         enquiry_number: numberById.get(send.enquiry_id) || "",
-        text: `chose ${send.agent_name} as best quote`,
+        text: `selected ${send.agent_name} for the combined quote`,
       });
     }
   }
@@ -439,12 +453,18 @@ router.post("/enquiries", async (req, res) => {
     updated_by: access.userId,
   };
   if (!fields.enquiry_number) delete payload.enquiry_number;
+  const received = String(fields.deadline || "").slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(received)) payload.created_at = `${received}T12:00:00.000Z`;
 
   let inserted = await supabase
     .from("enquiries")
     .insert(payload)
     .select("id, enquiry_number, title, created_at")
     .single();
+  if (inserted.error && /created_at/i.test(inserted.error.message || "")) {
+    const { created_at: _created, ...withoutDate } = payload;
+    inserted = await supabase.from("enquiries").insert(withoutDate).select("id, enquiry_number, title, created_at").single();
+  }
   if (inserted.error && /in_operations/i.test(inserted.error.message || "")) {
     const { in_operations: _flag, ...withoutFlag } = payload;
     inserted = await supabase.from("enquiries").insert(withoutFlag).select("id, enquiry_number, title, created_at").single();
@@ -689,11 +709,13 @@ router.put("/agents/:id", async (req, res) => {
     quoted_price: z.number().positive().optional().nullable(),
     currency: z.string().trim().optional().nullable(),
     notes: z.string().optional().nullable(),
+    screenshot_url: z.string().trim().max(8000).optional().nullable(),
   }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "Paste the quote you received" });
   const quoteText = parsed.data.notes ?? undefined;
+  const screenshot = parsed.data.screenshot_url === undefined ? undefined : (parsed.data.screenshot_url || null);
   const amount = parsed.data.quoted_price ?? (quoteText ? firstAmount(quoteText) : null);
-  if (amount == null && !String(quoteText || "").trim()) return res.status(400).json({ error: "Paste the quote you received" });
+  if (amount == null && !String(quoteText || "").trim() && !screenshot) return res.status(400).json({ error: "Paste the quote or upload a rate screenshot" });
 
   const { data: send } = await supabase.from("enquiry_agent_sends").select("*").eq("id", req.params.id).maybeSingle();
   if (!send) return res.status(404).json({ error: "Agent send not found" });
@@ -701,17 +723,21 @@ router.put("/agents/:id", async (req, res) => {
     return res.status(403).json({ error: "Join this inquiry before adding a quote" });
   }
 
-  const { data, error } = await supabase
-    .from("enquiry_agent_sends")
-    .update({
-      quoted_price: amount,
-      currency: parsed.data.currency || send.currency,
-      notes: quoteText !== undefined ? quoteText : send.notes,
-      quoted_at: new Date().toISOString(),
-    })
-    .eq("id", send.id)
-    .select("*")
-    .single();
+  const patch: Record<string, unknown> = {
+    quoted_price: amount ?? send.quoted_price,
+    currency: parsed.data.currency || send.currency,
+    notes: quoteText !== undefined ? quoteText : send.notes,
+    quoted_at: new Date().toISOString(),
+  };
+  if (screenshot !== undefined) patch.rate_screenshot_url = screenshot;
+
+  let { data, error } = await supabase.from("enquiry_agent_sends").update(patch).eq("id", send.id).select("*").single();
+  if (error && screenshot !== undefined && /rate_screenshot/i.test(error.message || "")) {
+    delete patch.rate_screenshot_url;
+    const retry = await supabase.from("enquiry_agent_sends").update(patch).eq("id", send.id).select("*").single();
+    data = retry.data;
+    error = retry.error;
+  }
 
   if (error || !data) return res.status(500).json({ error: error?.message || "Could not save the rate" });
 
@@ -758,8 +784,12 @@ router.post("/agents/:id/best", async (req, res) => {
   if (!(await canWorkSend(access, send))) {
     return res.status(403).json({ error: "Join this inquiry before choosing a best quote" });
   }
-  if (send.quoted_price == null && !String(send.notes || "").trim()) {
-    return res.status(400).json({ error: "Paste the quote before choosing it" });
+  if (send.is_best) {
+    await supabase.from("enquiry_agent_sends").update({ is_best: false, chosen_at: null }).eq("id", send.id);
+    return res.json({ ok: true, combined: false, enquiry_number: send.enquiry_id });
+  }
+  if (send.quoted_price == null && !String(send.notes || "").trim() && !String(send.rate_screenshot_url || "").trim()) {
+    return res.status(400).json({ error: "Paste the quote or upload a screenshot before adding this agent to the combined quote" });
   }
   if (send.quoted_price == null) {
     const amount = firstAmount(send.notes || "") || 1;
@@ -773,66 +803,59 @@ router.post("/agents/:id/best", async (req, res) => {
   const { data: actor } = await supabase.from("users").select("full_name").eq("id", send.user_id).maybeSingle();
   const who = actor?.full_name || "Operations";
 
-  let quotation;
-  try {
-    quotation = await ensureQuotation(enquiry, access.userId);
-  } catch (err) {
-    return res.status(500).json({ error: err instanceof Error ? err.message : "Could not open a quotation" });
-  }
-
-  const note = [`Selected by ${who}`, send.notes].filter(Boolean).join(" — ");
+  const chosenAt = new Date().toISOString();
   let vendorQuoteId = send.vendor_quote_id as string | null;
-
-  if (vendorQuoteId) {
-    const { error } = await supabase
-      .from("quotation_vendor_quotes")
-      .update({
-        quoted_price: send.quoted_price,
-        currency: send.currency || enquiry.client_currency || "GBP",
-        vendor_name: send.agent_name,
-        notes: note,
-        logged_by: send.user_id,
-        quote_received_at: new Date().toISOString(),
-      })
-      .eq("id", vendorQuoteId);
-    if (error) return res.status(500).json({ error: error.message });
-  } else {
-    const { data: created, error } = await supabase
-      .from("quotation_vendor_quotes")
-      .insert({
-        quotation_id: quotation.id,
-        vendor_id: send.vendor_id,
-        vendor_name: send.agent_name,
-        quoted_price: send.quoted_price,
-        currency: send.currency || enquiry.client_currency || "GBP",
-        quote_received_at: new Date().toISOString(),
-        notes: note,
-        logged_by: send.user_id,
-        is_chosen: false,
-      })
-      .select("id")
-      .single();
-    if (error || !created) return res.status(500).json({ error: error?.message || "Could not save the quote" });
-    vendorQuoteId = created.id;
+  let quotationId: string | null = null;
+  try {
+    const quotation = await ensureQuotation(enquiry, access.userId);
+    quotationId = quotation.id;
+    const note = [`Selected by ${who}`, send.notes].filter(Boolean).join(" — ");
+    if (vendorQuoteId) {
+      await supabase
+        .from("quotation_vendor_quotes")
+        .update({
+          quoted_price: send.quoted_price,
+          currency: send.currency || enquiry.client_currency || "GBP",
+          vendor_name: send.agent_name,
+          notes: note,
+          logged_by: send.user_id,
+          quote_received_at: chosenAt,
+        })
+        .eq("id", vendorQuoteId);
+    } else {
+      const { data: created } = await supabase
+        .from("quotation_vendor_quotes")
+        .insert({
+          quotation_id: quotation.id,
+          vendor_id: send.vendor_id,
+          vendor_name: send.agent_name,
+          quoted_price: send.quoted_price,
+          currency: send.currency || enquiry.client_currency || "GBP",
+          quote_received_at: chosenAt,
+          notes: note,
+          logged_by: send.user_id,
+          is_chosen: false,
+        })
+        .select("id")
+        .single();
+      vendorQuoteId = created?.id || null;
+    }
+    if (vendorQuoteId) {
+      await supabase.from("quotation_vendor_quotes").update({ is_chosen: true, quote_line_status: "finalised" }).eq("id", vendorQuoteId);
+      await supabase.from("quotations").update({ chosen_quote_id: vendorQuoteId, updated_by: access.userId }).eq("id", quotation.id);
+    }
+  } catch {
+    /* pipeline still records the combined agent even if the CRM quotation row cannot be opened */
   }
 
-  await supabase.from("enquiry_agent_sends").update({ is_best: false }).eq("enquiry_id", send.enquiry_id).eq("user_id", send.user_id);
   await supabase.from("enquiry_agent_sends").update({
     is_best: true,
     vendor_quote_id: vendorQuoteId,
-    chosen_at: new Date().toISOString(),
+    chosen_at: chosenAt,
   }).eq("id", send.id);
-
-  await supabase.from("quotation_vendor_quotes").update({ is_chosen: false }).eq("quotation_id", quotation.id);
-  await supabase
-    .from("quotation_vendor_quotes")
-    .update({ is_chosen: true, quote_line_status: "finalised" })
-    .eq("id", vendorQuoteId);
-  await supabase.from("quotations").update({ chosen_quote_id: vendorQuoteId, updated_by: access.userId }).eq("id", quotation.id);
-
   await supabase.from("enquiry_operators").update({ status: "quoted" }).eq("enquiry_id", send.enquiry_id).eq("user_id", send.user_id);
 
-  res.json({ ok: true, quotation_id: quotation.id, vendor_quote_id: vendorQuoteId, enquiry_number: enquiry.enquiry_number });
+  res.json({ ok: true, combined: true, quotation_id: quotationId, vendor_quote_id: vendorQuoteId, enquiry_number: enquiry.enquiry_number });
 });
 
 const directorySchema = z.object({
@@ -893,6 +916,48 @@ router.delete("/directory/:id", async (req, res) => {
   const { error } = await supabase.from("operations_agents").delete().eq("id", req.params.id);
   if (error) return res.status(500).json({ error: error.message });
   res.json({ ok: true });
+});
+
+router.put("/enquiries/:id/pricing", async (req, res) => {
+  const access = await requireOperations(req, res);
+  if (!access) return;
+  const parsed = z.object({
+    profit: z.string().optional().nullable(),
+    final: z.string().optional().nullable(),
+    sent: z.boolean().optional(),
+    sent_at: z.string().optional().nullable(),
+    revised: z.string().optional().nullable(),
+    revised_at: z.string().optional().nullable(),
+    revised_sent: z.boolean().optional(),
+  }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Save the quote first" });
+
+  const { data: enquiry } = await supabase.from("enquiries").select("id, stage").eq("id", req.params.id).maybeSingle();
+  if (!enquiry) return res.status(404).json({ error: "Enquiry not found" });
+  if (!(await canWorkSend(access, { user_id: "", enquiry_id: enquiry.id })) && !access.superAdmin) {
+    return res.status(403).json({ error: "Join this inquiry before saving the quote" });
+  }
+
+  const notes = JSON.stringify({
+    profit: String(parsed.data.profit || "").trim(),
+    final: String(parsed.data.final || "").trim(),
+    sent: Boolean(parsed.data.sent),
+    sent_at: parsed.data.sent_at || undefined,
+    revised: String(parsed.data.revised || "").trim() || undefined,
+    revised_at: parsed.data.revised_at || undefined,
+    revised_sent: Boolean(parsed.data.revised_sent),
+  });
+  const patch: Record<string, unknown> = {
+    client_price_notes: notes,
+    updated_by: access.userId,
+  };
+  if (!CLOSED.includes(enquiry.stage)) {
+    if (String(parsed.data.revised || "").trim()) patch.stage = "follow_up";
+    else if (parsed.data.sent) patch.stage = "quote_sent";
+  }
+  const { data, error } = await supabase.from("enquiries").update(patch).eq("id", enquiry.id).select("id, client_price_notes, stage").single();
+  if (error || !data) return res.status(500).json({ error: error?.message || "Could not save the quote" });
+  res.json(data);
 });
 
 router.post("/enquiries/:id/updates", async (req, res) => {
