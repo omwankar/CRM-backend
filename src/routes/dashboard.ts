@@ -297,6 +297,89 @@ router.get('/stats', async (req, res) => {
       end_date: r.end_date,
     }));
 
+    const openStages = ['new_enquiry', 'under_review', 'preparing', 'quote_sent', 'follow_up'];
+    const [
+      openEnquiriesRes,
+      enquiriesTodayRes,
+      quotesAwaitingRes,
+      quotesExpiringRes,
+      jobsTransitRes,
+      jobsExceptionRes,
+      overdueInvoicesRes,
+      alertsListRes,
+      activeUsersRes,
+      clockedInRes,
+    ] = await Promise.all([
+      supabase.from('enquiries').select('id', { count: 'exact', head: true }).in('stage', openStages),
+      supabase.from('enquiries').select('id', { count: 'exact', head: true }).gte('created_at', `${today}T00:00:00.000Z`),
+      supabase
+        .from('quotations')
+        .select('id', { count: 'exact', head: true })
+        .in('status', ['sent', 'Sent', 'awaiting_reply', 'pending']),
+      supabase
+        .from('quotations')
+        .select('id', { count: 'exact', head: true })
+        .in('status', ['sent', 'Sent', 'awaiting_reply', 'pending'])
+        .lte('valid_until', nextWeekStr)
+        .gte('valid_until', today),
+      supabase.from('jobs').select('id', { count: 'exact', head: true }).is('deleted_at', null).in('status', ['in_transit', 'In Transit', 'at_customs', 'booked']),
+      supabase.from('jobs').select('id', { count: 'exact', head: true }).is('deleted_at', null).in('status', ['exception', 'Exception', 'on_hold']),
+      supabase
+        .from('invoices')
+        .select('id, total, amount_paid, due_date, status')
+        .is('deleted_at', null)
+        .lt('due_date', today)
+        .not('status', 'in', '("paid","cancelled","void")'),
+      supabase
+        .from('alerts')
+        .select('id, title, message, module, created_at, severity')
+        .eq('is_dismissed', false)
+        .order('created_at', { ascending: false })
+        .limit(6),
+      supabase.from('users').select('id', { count: 'exact', head: true }).eq('is_active', true),
+      supabase
+        .from('clock_sessions')
+        .select('id', { count: 'exact', head: true })
+        .gte('clock_in', `${today}T00:00:00.000Z`)
+        .is('clock_out', null),
+    ]);
+
+    const overdueRows = overdueInvoicesRes.error ? [] : overdueInvoicesRes.data || [];
+    const overdueAmount = overdueRows.reduce((sum: number, row: any) => {
+      const total = Number(row.total || 0);
+      const paid = Number(row.amount_paid || 0);
+      return sum + Math.max(0, total - paid);
+    }, 0);
+
+    const formatMoney = (value: number) => {
+      if (value >= 1000) return `£${(value / 1000).toFixed(value >= 10000 ? 0 : 1)}k`;
+      return `£${Math.round(value).toLocaleString('en-GB')}`;
+    };
+
+    const overview = {
+      openEnquiries: countOrZero(openEnquiriesRes),
+      enquiriesNewToday: countOrZero(enquiriesTodayRes),
+      quotesAwaiting: countOrZero(quotesAwaitingRes),
+      quotesExpiringThisWeek: countOrZero(quotesExpiringRes),
+      jobsInTransit: countOrZero(jobsTransitRes),
+      jobExceptions: countOrZero(jobsExceptionRes),
+      overdueInvoicesAmount: overdueAmount,
+      overdueInvoicesAmountLabel: formatMoney(overdueAmount),
+      overdueInvoicesCount: overdueRows.length,
+      present: countOrZero(clockedInRes),
+      activeStaff: countOrZero(activeUsersRes),
+      onLeaveCount: onLeaveToday.length,
+    };
+
+    const alertItems = (alertsListRes.error ? [] : alertsListRes.data || []).map((row: any) => ({
+      id: row.id,
+      title: row.title || 'Alert',
+      detail: row.message || row.module || '',
+      module: row.module || 'Operations',
+      created_at: row.created_at,
+      severity: row.severity || 'info',
+    }));
+
     res.json({
       stats: {
         projects: countOrZero(projectsRes),
@@ -314,6 +397,8 @@ router.get('/stats', async (req, res) => {
         alerts: countOrZero(alertsRes),
         hoursToday: Math.round(hoursToday * 100) / 100,
       },
+      overview,
+      alertItems,
       crm,
       pipelineOverview,
       recentActivity: recentActivity || [],
