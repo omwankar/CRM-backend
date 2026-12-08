@@ -131,6 +131,68 @@ function quoteFlags(notes?: string | null) {
   }
 }
 
+function isWon(row: { stage?: string | null; outcome?: string | null }) {
+  return row.stage === "won_closed" && /^won\b/i.test(String(row.outcome || "").trim());
+}
+
+const MILESTONES = ["booking_confirmed", "cargo_ready", "departed", "in_transit", "arrived", "customs_clearance", "delivered"] as const;
+
+function shipmentDefaults(enquiry: Record<string, any>, combined: Array<{ agent_name?: string | null }>) {
+  const text = String(enquiry.requirement || "");
+  const lines = text.split("\n").map((line) => line.trim()).filter(Boolean);
+  const candidates = [...lines, String(enquiry.title || "")];
+  const laneLine = candidates.find((line) => /→|->/.test(line)) || candidates.find((line) => /\bto\b/i.test(line)) || "";
+  const lane = laneLine.split(" · ")[0];
+  const [origin, destination] = lane.split(/\s*(?:→|->|\bto\b)\s*/i).map((part) => part.trim());
+  const modeOf = (value: string) => {
+    const lower = value.toLowerCase();
+    return /\bair\b/.test(lower) ? "Air"
+      : /ocean|\bsea\b|fcl|lcl/.test(lower) ? "Ocean"
+        : /\bland\b|\broad\b|truck/.test(lower) ? "Land"
+          : /courier|express/.test(lower) ? "Courier"
+            : null;
+  };
+  const mode = laneLine.split(" · ").slice(1).map(modeOf).find(Boolean) || modeOf(text);
+  const weight = text.match(/(\d[\d,.]*)\s*(?:kg|kgs)\b/i);
+  return {
+    shipment_number: `SHP-${enquiry.enquiry_number}`,
+    mode,
+    origin: origin || null,
+    destination: destination || null,
+    carrier: combined.map((send) => send.agent_name).filter(Boolean).join(", ") || null,
+    chargeable_weight: weight ? `${weight[1]} kg` : null,
+  };
+}
+
+async function ensureShipment(enquiryId: string, userId: string) {
+  const existing = await supabase.from("ops_shipments").select("*").eq("enquiry_id", enquiryId).maybeSingle();
+  if (existing.error) throw new Error(existing.error.message);
+  if (existing.data) return existing.data;
+  const { data: enquiry } = await supabase.from("enquiries").select("id, enquiry_number, title, requirement").eq("id", enquiryId).maybeSingle();
+  if (!enquiry) throw new Error("Enquiry not found");
+  const { data: combined } = await supabase.from("enquiry_agent_sends").select("agent_name").eq("enquiry_id", enquiryId).eq("is_best", true);
+  const { data, error } = await supabase
+    .from("ops_shipments")
+    .insert({ enquiry_id: enquiryId, ...shipmentDefaults(enquiry, combined || []), created_by: userId })
+    .select("*")
+    .single();
+  if (error && /duplicate|unique/i.test(error.message || "")) {
+    const again = await supabase.from("ops_shipments").select("*").eq("enquiry_id", enquiryId).single();
+    return again.data;
+  }
+  if (error || !data) throw new Error(error?.message || "Could not open the shipment");
+  return data;
+}
+
+async function refreshShipmentStatus(shipmentId: string) {
+  const { data: events } = await supabase.from("ops_shipment_events").select("milestone").eq("shipment_id", shipmentId);
+  const reached = (events || []).reduce((best, event) => Math.max(best, MILESTONES.indexOf(event.milestone)), -1);
+  await supabase
+    .from("ops_shipments")
+    .update({ status: MILESTONES[Math.max(0, reached)], updated_at: new Date().toISOString() })
+    .eq("id", shipmentId);
+}
+
 function firstAmount(text: string) {
   const match = String(text || "").replace(/,/g, "").match(/(\d+(?:\.\d+)?)/);
   return match ? Number(match[1]) : null;
@@ -201,17 +263,22 @@ router.get("/pipeline", async (req, res) => {
     .neq("stage", "lost_closed")
     .order("created_at", { ascending: false })
     .limit(400);
+  const noRows = Promise.resolve({ data: [] as Array<Record<string, never>>, error: null });
   const closedQuery = includeClosed
-    ? supabase.from("enquiries").select(enquiryCols).in("id", scopeIds).in("stage", CLOSED).order("created_at", { ascending: false }).limit(200)
+    ? supabase.from("enquiries").select(enquiryCols).in("id", scopeIds).eq("stage", "lost_closed").order("created_at", { ascending: false }).limit(200)
+    : null;
+  const wonQuery = includeClosed
+    ? supabase.from("enquiries").select(enquiryCols).in("id", scopeIds).eq("stage", "won_closed").order("created_at", { ascending: false }).limit(300)
     : null;
 
-  const [{ data: members }, openRes, closedRes] = await Promise.all([
+  const [{ data: members }, openRes, closedRes, wonRes] = await Promise.all([
     supabase.from("users").select("id, full_name").eq("in_operations", true).eq("is_active", true).order("full_name"),
     openQuery,
-    closedQuery ?? Promise.resolve({ data: [] as Array<Record<string, never>>, error: null }),
+    closedQuery ?? noRows,
+    wonQuery ?? noRows,
   ]);
-  const error = openRes.error || closedRes.error;
-  const enquiries = [...(openRes.data || []), ...(closedRes.data || [])] as Array<Record<string, any>>;
+  const error = openRes.error || closedRes.error || wonRes.error;
+  const enquiries = [...(openRes.data || []), ...(wonRes.data || []), ...(closedRes.data || [])] as Array<Record<string, any>>;
   let directoryQuery = await supabase.from("operations_agents").select("id, company_name, contact_name, email, phone, country, mode, created_at").order("company_name");
   if (directoryQuery.error && /country|mode/i.test(directoryQuery.error.message || "")) {
     directoryQuery = await supabase.from("operations_agents").select("id, company_name, contact_name, email, phone, created_at").order("company_name") as typeof directoryQuery;
@@ -236,11 +303,13 @@ router.get("/pipeline", async (req, res) => {
   let operators: Array<{ enquiry_id: string; user_id: string; status: string; joined_at: string }> = [];
   let sends: Array<Record<string, any>> = [];
   let updates: Array<Record<string, any>> = [];
+  let shipments: Array<{ id: string; enquiry_id: string; shipment_number: string; status: string; eta: string | null }> = [];
   if (ids.length) {
-    const [opRes, sendRes, updateRes] = await Promise.all([
+    const [opRes, sendRes, updateRes, shipRes] = await Promise.all([
       supabase.from("enquiry_operators").select("enquiry_id, user_id, status, joined_at").in("enquiry_id", ids),
       supabase.from("enquiry_agent_sends").select("*").in("enquiry_id", ids).order("sent_at", { ascending: true }),
       supabase.from("enquiry_updates").select("id, enquiry_id, user_id, body, created_at").in("enquiry_id", ids).order("created_at", { ascending: false }),
+      supabase.from("ops_shipments").select("id, enquiry_id, shipment_number, status, eta").in("enquiry_id", ids),
     ]);
     if (opRes.error) return res.status(500).json({ error: opRes.error.message });
     if (sendRes.error) return res.status(500).json({ error: sendRes.error.message });
@@ -248,6 +317,7 @@ router.get("/pipeline", async (req, res) => {
     operators = opRes.data || [];
     sends = sendRes.data || [];
     updates = updateRes.data || [];
+    shipments = shipRes.error ? [] : shipRes.data || [];
   }
 
   const nameIds = new Set<string>([
@@ -287,10 +357,14 @@ router.get("/pipeline", async (req, res) => {
     const rowSends = sends.filter((send) => send.enquiry_id === row.id);
     const rowOps = operators.filter((op) => op.enquiry_id === row.id);
     const flags = quoteFlags(row.client_price_notes);
+    const shipment = shipments.find((item) => item.enquiry_id === row.id) || null;
     return {
       ...row,
       route: routeLine(row),
-      column: CLOSED.includes(row.stage)
+      shipment,
+      column: isWon(row) || (shipment && row.stage === "won_closed")
+        ? "shipment"
+        : CLOSED.includes(row.stage)
         ? "closed"
         : flags.revised
           ? "revised"
@@ -980,16 +1054,15 @@ router.post("/enquiries/:id/close", async (req, res) => {
   const access = await requireOperations(req, res);
   if (!access) return;
   const parsed = z.object({
-    outcome: z.enum(["Closed", "Lost", "No response", "Follow-up closed"]).optional(),
+    outcome: z.enum(["Won", "Closed", "Lost", "No response", "Follow-up closed"]).optional(),
     remark: z.string().trim().optional().nullable(),
   }).safeParse(req.body || {});
   const outcome = parsed.success ? parsed.data.outcome || "Closed" : "Closed";
   const remark = parsed.success ? parsed.data.remark || null : null;
-  const stage = outcome === "Lost" ? "lost_closed" : "won_closed";
   const { data, error } = await supabase
     .from("enquiries")
     .update({
-      stage: outcome === "Lost" || outcome === "No response" ? "lost_closed" : stage,
+      stage: outcome === "Lost" || outcome === "No response" ? "lost_closed" : "won_closed",
       outcome: [outcome, remark].filter(Boolean).join(" — "),
       updated_by: access.userId,
     })
@@ -997,7 +1070,183 @@ router.post("/enquiries/:id/close", async (req, res) => {
     .select("id, enquiry_number, stage, outcome")
     .single();
   if (error || !data) return res.status(500).json({ error: error?.message || "Could not close the inquiry" });
-  res.json(data);
+  let shipment = null;
+  if (outcome === "Won") {
+    try {
+      shipment = await ensureShipment(data.id, access.userId);
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : "Inquiry is won, but the shipment could not be opened" });
+    }
+  }
+  res.json({ ...data, shipment });
+});
+
+async function shipmentBundle(shipmentId: string) {
+  const [shipRes, eventRes, docRes] = await Promise.all([
+    supabase.from("ops_shipments").select("*").eq("id", shipmentId).maybeSingle(),
+    supabase.from("ops_shipment_events").select("*").eq("shipment_id", shipmentId).order("event_at", { ascending: false }),
+    supabase.from("ops_shipment_documents").select("*").eq("shipment_id", shipmentId).order("created_at", { ascending: false }),
+  ]);
+  if (shipRes.error) throw new Error(shipRes.error.message);
+  if (!shipRes.data) return null;
+  const userIds = Array.from(new Set([...(eventRes.data || []).map((row) => row.created_by), ...(docRes.data || []).map((row) => row.uploaded_by)].filter(Boolean)));
+  let names: Record<string, string> = {};
+  if (userIds.length) {
+    const { data: people } = await supabase.from("users").select("id, full_name").in("id", userIds);
+    names = Object.fromEntries((people || []).map((person) => [person.id, person.full_name || "Operations"]));
+  }
+  return {
+    shipment: shipRes.data,
+    events: (eventRes.data || []).map((row) => ({ ...row, created_by_name: row.created_by ? names[row.created_by] || "Operations" : null })),
+    documents: (docRes.data || []).map((row) => ({ ...row, uploaded_by_name: row.uploaded_by ? names[row.uploaded_by] || "Operations" : null })),
+  };
+}
+
+async function shipmentFor(req: express.Request, res: express.Response) {
+  const access = await requireOperations(req, res);
+  if (!access) return null;
+  const { data: shipment } = await supabase.from("ops_shipments").select("id, enquiry_id").eq("id", req.params.id).maybeSingle();
+  if (!shipment) {
+    res.status(404).json({ error: "Shipment not found" });
+    return null;
+  }
+  return { access, shipment };
+}
+
+// GET /api/operations/enquiries/:id/shipment — opens the shipment for a won inquiry
+router.get("/enquiries/:id/shipment", async (req, res) => {
+  const access = await requireOperations(req, res);
+  if (!access) return;
+  const { data: enquiry } = await supabase.from("enquiries").select("id, stage, outcome").eq("id", req.params.id).maybeSingle();
+  if (!enquiry) return res.status(404).json({ error: "Enquiry not found" });
+  const { data: existing } = await supabase.from("ops_shipments").select("id").eq("enquiry_id", enquiry.id).maybeSingle();
+  if (!existing && !isWon(enquiry)) return res.status(404).json({ error: "Close this inquiry as Won to open the shipment" });
+  try {
+    const shipment = existing || (await ensureShipment(enquiry.id, access.userId));
+    res.json(await shipmentBundle(shipment.id));
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : "Could not open the shipment" });
+  }
+});
+
+router.get("/shipments/:id", async (req, res) => {
+  const ctx = await shipmentFor(req, res);
+  if (!ctx) return;
+  res.json(await shipmentBundle(ctx.shipment.id));
+});
+
+const optionalText = z.string().trim().max(500).optional().nullable();
+const optionalDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().nullable().or(z.literal("").transform(() => null));
+
+router.put("/shipments/:id", async (req, res) => {
+  const ctx = await shipmentFor(req, res);
+  if (!ctx) return;
+  const parsed = z.object({
+    shipment_number: z.string().trim().min(1).max(120).optional(),
+    mode: optionalText,
+    origin: optionalText,
+    destination: optionalText,
+    etd: optionalDate,
+    eta: optionalDate,
+    carrier: optionalText,
+    flight_or_vessel: optionalText,
+    awb_bl: optionalText,
+    chargeable_weight: optionalText,
+  }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Check the shipment details and try again" });
+  const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+  for (const [key, value] of Object.entries(parsed.data)) {
+    if (value !== undefined) patch[key] = typeof value === "string" ? value.trim() || null : value;
+  }
+  const { error } = await supabase.from("ops_shipments").update(patch).eq("id", ctx.shipment.id);
+  if (error) return res.status(500).json({ error: error.message });
+  res.json(await shipmentBundle(ctx.shipment.id));
+});
+
+const eventSchema = z.object({
+  milestone: z.enum(MILESTONES),
+  event_at: z.string().min(10),
+  location: optionalText,
+  remark: z.string().trim().max(2000).optional().nullable(),
+});
+
+router.post("/shipments/:id/events", async (req, res) => {
+  const ctx = await shipmentFor(req, res);
+  if (!ctx) return;
+  const parsed = eventSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Choose a milestone and date" });
+  const when = new Date(parsed.data.event_at);
+  if (Number.isNaN(when.getTime())) return res.status(400).json({ error: "Enter a valid date and time" });
+  const { error } = await supabase.from("ops_shipment_events").insert({
+    shipment_id: ctx.shipment.id,
+    milestone: parsed.data.milestone,
+    event_at: when.toISOString(),
+    location: parsed.data.location || null,
+    remark: parsed.data.remark || null,
+    created_by: ctx.access.userId,
+  });
+  if (error) return res.status(500).json({ error: error.message });
+  await refreshShipmentStatus(ctx.shipment.id);
+  res.status(201).json(await shipmentBundle(ctx.shipment.id));
+});
+
+router.put("/shipments/:id/events/:eventId", async (req, res) => {
+  const ctx = await shipmentFor(req, res);
+  if (!ctx) return;
+  const parsed = eventSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Choose a milestone and date" });
+  const when = new Date(parsed.data.event_at);
+  if (Number.isNaN(when.getTime())) return res.status(400).json({ error: "Enter a valid date and time" });
+  const { error } = await supabase
+    .from("ops_shipment_events")
+    .update({
+      milestone: parsed.data.milestone,
+      event_at: when.toISOString(),
+      location: parsed.data.location || null,
+      remark: parsed.data.remark || null,
+    })
+    .eq("id", req.params.eventId)
+    .eq("shipment_id", ctx.shipment.id);
+  if (error) return res.status(500).json({ error: error.message });
+  await refreshShipmentStatus(ctx.shipment.id);
+  res.json(await shipmentBundle(ctx.shipment.id));
+});
+
+router.delete("/shipments/:id/events/:eventId", async (req, res) => {
+  const ctx = await shipmentFor(req, res);
+  if (!ctx) return;
+  const { error } = await supabase.from("ops_shipment_events").delete().eq("id", req.params.eventId).eq("shipment_id", ctx.shipment.id);
+  if (error) return res.status(500).json({ error: error.message });
+  await refreshShipmentStatus(ctx.shipment.id);
+  res.json(await shipmentBundle(ctx.shipment.id));
+});
+
+router.post("/shipments/:id/documents", async (req, res) => {
+  const ctx = await shipmentFor(req, res);
+  if (!ctx) return;
+  const parsed = z.object({
+    doc_type: z.enum(["Booking confirmation", "AWB/BL", "Commercial invoice", "Packing list", "Other"]).default("Other"),
+    file_name: z.string().trim().min(1).max(300),
+    file_url: z.string().trim().min(1).max(8000),
+    size: z.number().int().nonnegative().optional().nullable(),
+  }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Upload the file first" });
+  const { error } = await supabase.from("ops_shipment_documents").insert({
+    shipment_id: ctx.shipment.id,
+    ...parsed.data,
+    size: parsed.data.size ?? null,
+    uploaded_by: ctx.access.userId,
+  });
+  if (error) return res.status(500).json({ error: error.message });
+  res.status(201).json(await shipmentBundle(ctx.shipment.id));
+});
+
+router.delete("/shipments/:id/documents/:docId", async (req, res) => {
+  const ctx = await shipmentFor(req, res);
+  if (!ctx) return;
+  const { error } = await supabase.from("ops_shipment_documents").delete().eq("id", req.params.docId).eq("shipment_id", ctx.shipment.id);
+  if (error) return res.status(500).json({ error: error.message });
+  res.json(await shipmentBundle(ctx.shipment.id));
 });
 
 router.delete("/enquiries/:id", async (req, res) => {

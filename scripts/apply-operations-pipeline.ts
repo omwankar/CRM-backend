@@ -63,6 +63,7 @@ async function main() {
     "058_operations_amaldas.sql",
     "059_leads_category_contacted.sql",
     "060_operations_rate_screenshot.sql",
+    "061_operations_shipments.sql",
   ]
     .map((name) => fs.readFileSync(path.join(dir, name), "utf8"))
     .join("\n");
