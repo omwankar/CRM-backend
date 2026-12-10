@@ -184,6 +184,7 @@ router.post('/agents', async (req, res) => {
 router.put('/agents/:id', async (req, res) => {
   const parsed = agentSchema.partial().safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+  const { data: current } = await supabase.from('freight_agents').select('name').eq('id', req.params.id).maybeSingle();
   const { data, error } = await supabase
     .from('freight_agents')
     .update(parsed.data)
@@ -191,6 +192,14 @@ router.put('/agents/:id', async (req, res) => {
     .select('*')
     .single();
   if (error) return res.status(400).json({ error: error.message });
+  if (parsed.data.name && data?.name) {
+    await supabase.from('ocean_freight_rates').update({ agent_name: data.name }).eq('agent_id', req.params.id);
+    await supabase.from('air_freight_rates').update({ agent_name: data.name }).eq('agent_id', req.params.id);
+    if (current?.name && current.name !== data.name) {
+      await supabase.from('ocean_freight_rates').update({ agent_name: data.name, agent_id: data.id }).eq('agent_name', current.name);
+      await supabase.from('air_freight_rates').update({ agent_name: data.name, agent_id: data.id }).eq('agent_name', current.name);
+    }
+  }
   res.json(data);
 });
 
