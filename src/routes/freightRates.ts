@@ -65,6 +65,51 @@ const airSchema = z.object({
   received_at: z.string().optional().nullable(),
 });
 
+function todayIso() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function norm(value?: string | null) {
+  return String(value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+function containerKey(value?: string | null) {
+  const v = String(value || '')
+    .toUpperCase()
+    .replace(/\s/g, '');
+  if (/^20/.test(v)) return '20GP';
+  if (/^40(HQ|HC)/.test(v)) return '40HC';
+  if (/^40/.test(v)) return '40GP';
+  return v;
+}
+
+function isActive(validTo?: string | null) {
+  return Boolean(validTo && String(validTo).slice(0, 10) >= todayIso());
+}
+
+function oceanMatchKey(row: {
+  agent_name?: string | null;
+  pol?: string | null;
+  pod?: string | null;
+  container?: string | null;
+  carrier?: string | null;
+  mode?: string | null;
+}) {
+  return [norm(row.agent_name), norm(row.pol), norm(row.pod), containerKey(row.container), norm(row.carrier), row.mode || 'FCL'].join('|');
+}
+
+function airMatchKey(row: {
+  agent_name?: string | null;
+  origin_airport?: string | null;
+  dest_airport?: string | null;
+  airline?: string | null;
+}) {
+  return [norm(row.agent_name), norm(row.origin_airport), norm(row.dest_airport), norm(row.airline)].join('|');
+}
+
 async function ensureAgent(
   name: string,
   extras?: { country?: string | null; contact_person?: string | null; email?: string | null; phone?: string | null },
@@ -206,6 +251,100 @@ router.delete('/ocean/:id', async (req, res) => {
   res.json({ ok: true });
 });
 
+async function upsertOceanRates(rows: Array<Record<string, unknown>>) {
+  const agentName = String(rows[0]?.agent_name || '');
+  const { data: existing, error: loadError } = await supabase
+    .from('ocean_freight_rates')
+    .select('*')
+    .ilike('agent_name', agentName.replace(/[%_]/g, '\\$&'));
+  if (loadError) throw new Error(loadError.message);
+
+  const active = new Map<string, Array<{ id: string }>>();
+  (existing || []).forEach((row) => {
+    if (!isActive(row.valid_to)) return;
+    const key = oceanMatchKey(row);
+    const list = active.get(key) || [];
+    list.push(row);
+    active.set(key, list);
+  });
+
+  const saved: unknown[] = [];
+  for (const row of rows) {
+    const key = oceanMatchKey(row as Parameters<typeof oceanMatchKey>[0]);
+    const matches = active.get(key) || [];
+    if (matches.length) {
+      const [keep, ...extras] = matches;
+      const { data, error } = await supabase.from('ocean_freight_rates').update(row).eq('id', keep.id).select('*').single();
+      if (error) throw new Error(error.message);
+      if (extras.length) {
+        const { error: deleteError } = await supabase
+          .from('ocean_freight_rates')
+          .delete()
+          .in(
+            'id',
+            extras.map((item) => item.id),
+          );
+        if (deleteError) throw new Error(deleteError.message);
+      }
+      active.set(key, [{ id: keep.id }]);
+      saved.push(data);
+    } else {
+      const { data, error } = await supabase.from('ocean_freight_rates').insert(row).select('*').single();
+      if (error) throw new Error(error.message);
+      active.set(key, [{ id: data.id }]);
+      saved.push(data);
+    }
+  }
+  return saved;
+}
+
+async function upsertAirRates(rows: Array<Record<string, unknown>>) {
+  const agentName = String(rows[0]?.agent_name || '');
+  const { data: existing, error: loadError } = await supabase
+    .from('air_freight_rates')
+    .select('*')
+    .ilike('agent_name', agentName.replace(/[%_]/g, '\\$&'));
+  if (loadError) throw new Error(loadError.message);
+
+  const active = new Map<string, Array<{ id: string }>>();
+  (existing || []).forEach((row) => {
+    if (!isActive(row.valid_to)) return;
+    const key = airMatchKey(row);
+    const list = active.get(key) || [];
+    list.push(row);
+    active.set(key, list);
+  });
+
+  const saved: unknown[] = [];
+  for (const row of rows) {
+    const key = airMatchKey(row as Parameters<typeof airMatchKey>[0]);
+    const matches = active.get(key) || [];
+    if (matches.length) {
+      const [keep, ...extras] = matches;
+      const { data, error } = await supabase.from('air_freight_rates').update(row).eq('id', keep.id).select('*').single();
+      if (error) throw new Error(error.message);
+      if (extras.length) {
+        const { error: deleteError } = await supabase
+          .from('air_freight_rates')
+          .delete()
+          .in(
+            'id',
+            extras.map((item) => item.id),
+          );
+        if (deleteError) throw new Error(deleteError.message);
+      }
+      active.set(key, [{ id: keep.id }]);
+      saved.push(data);
+    } else {
+      const { data, error } = await supabase.from('air_freight_rates').insert(row).select('*').single();
+      if (error) throw new Error(error.message);
+      active.set(key, [{ id: data.id }]);
+      saved.push(data);
+    }
+  }
+  return saved;
+}
+
 router.post('/ocean/import', async (req, res) => {
   const body = z
     .object({
@@ -237,9 +376,8 @@ router.post('/ocean/import', async (req, res) => {
       created_by: req.user?.id || null,
     }));
 
-    const { data, error } = await supabase.from('ocean_freight_rates').insert(rows).select('*');
-    if (error) return res.status(400).json({ error: error.message });
-    res.status(201).json({ data: data || [], count: data?.length || 0 });
+    const saved = await upsertOceanRates(rows);
+    res.status(201).json({ data: saved, count: saved.length });
   } catch (e) {
     res.status(400).json({ error: (e as Error).message });
   }
@@ -330,9 +468,8 @@ router.post('/air/import', async (req, res) => {
       created_by: req.user?.id || null,
     }));
 
-    const { data, error } = await supabase.from('air_freight_rates').insert(rows).select('*');
-    if (error) return res.status(400).json({ error: error.message });
-    res.status(201).json({ data: data || [], count: data?.length || 0 });
+    const saved = await upsertAirRates(rows);
+    res.status(201).json({ data: saved, count: saved.length });
   } catch (e) {
     res.status(400).json({ error: (e as Error).message });
   }
