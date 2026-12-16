@@ -1001,6 +1001,7 @@ router.put("/enquiries/:id/pricing", async (req, res) => {
     sent: z.boolean().optional(),
     sent_at: z.string().optional().nullable(),
     revised: z.string().optional().nullable(),
+    revised_profit: z.string().optional().nullable(),
     revised_at: z.string().optional().nullable(),
     revised_sent: z.boolean().optional(),
   }).safeParse(req.body);
@@ -1018,6 +1019,7 @@ router.put("/enquiries/:id/pricing", async (req, res) => {
     sent: Boolean(parsed.data.sent),
     sent_at: parsed.data.sent_at || undefined,
     revised: String(parsed.data.revised || "").trim() || undefined,
+    revised_profit: String(parsed.data.revised_profit || "").trim() || undefined,
     revised_at: parsed.data.revised_at || undefined,
     revised_sent: Boolean(parsed.data.revised_sent),
   });
